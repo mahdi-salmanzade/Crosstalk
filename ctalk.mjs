@@ -212,8 +212,159 @@ const indent = (s) =>
   String(s)
     .trim()
     .split('\n')
-    .map((l) => '  ' + l)
+    .map((l) => (l.trim() ? '  ' + l : ''))
     .join('\n')
+
+// ── markdown ────────────────────────────────────────────────────────────────
+// Agents answer in markdown whether you ask them to or not, so render it
+// instead of printing the syntax. Deliberately small: headings, lists, quotes,
+// rules, fenced code, tables, and inline emphasis/code/links. Anything it does
+// not recognise falls through as plain text, so it can never lose content.
+
+const ITALIC = '\x1b[3m'
+const UNDER = '\x1b[4m'
+const CODE = '\x1b[38;5;180m'
+const RULE = '\x1b[38;5;240m'
+const LINK = '\x1b[38;5;110m'
+
+let markdownOn = true
+
+const visibleLen = (s) => s.replace(/\x1b\[[0-9;]*m/g, '').length
+
+// Wrap to a column, measuring visible width so ANSI codes don't count.
+function wrapAt(text, width) {
+  const out = []
+  let cur = ''
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    if (cur && visibleLen(cur) + 1 + visibleLen(word) > width) {
+      out.push(cur)
+      cur = word
+    } else cur = cur ? `${cur} ${word}` : word
+  }
+  if (cur) out.push(cur)
+  return out.length ? out : ['']
+}
+
+// Inline spans. Code spans are stashed first so their contents are never
+// re-parsed as emphasis — `**` inside backticks is literal.
+function inline(s) {
+  const spans = []
+  let t = String(s).replace(/`([^`\n]+)`/g, (_, code) => {
+    spans.push(`${CODE}${code}${OFF}`)
+    return `\u0000${spans.length - 1}\u0000`
+  })
+  t = t
+    .replace(/<(https?:\/\/[^>\s]+)>/g, `${LINK}$1${OFF}`)
+    .replace(/!?\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, label, url) =>
+      label ? `${UNDER}${label}${OFF} ${DIM}${url}${OFF}` : `${LINK}${url}${OFF}`)
+    .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, `${BOLD}$2${OFF}`)
+    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, `${DIM}$1${OFF}`)
+    .replace(/(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?!\w)/g, `${ITALIC}$1${OFF}`)
+    // `_` only between non-word chars, so snake_case survives intact.
+    .replace(/(?<![\w\\])_(?=\S)([^_\n]*?\S)_(?!\w)/g, `${ITALIC}$1${OFF}`)
+  return t.replace(/\u0000(\d+)\u0000/g, (_, i) => spans[Number(i)])
+}
+
+const BULLETS = ['•', '◦', '▪']
+
+function markdown(src) {
+  const text = String(src).replace(/\r\n?/g, '\n').trim()
+  if (!markdownOn) return text
+  // -4: two for the indent every caller adds, two for breathing room.
+  const width = Math.max(40, (process.stdout.columns || 80) - 4)
+  const lines = text.split('\n')
+  const out = []
+  const gap = () => {
+    if (out.length && out[out.length - 1] !== '') out.push('')
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+
+    // Fenced code — kept verbatim behind a gutter, never wrapped.
+    const fence = line.match(/^\s*(```|~~~)(.*)$/)
+    if (fence) {
+      const lang = fence[2].trim()
+      gap()
+      if (lang) out.push(`${DIM}${lang}${OFF}`)
+      i++
+      while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) {
+        out.push(`${RULE}│${OFF} ${CODE}${lines[i++]}${OFF}`)
+      }
+      out.push('')
+      continue
+    }
+
+    // Table — header row followed by a |---|---| separator.
+    if (line.includes('|') && /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] ?? '')) {
+      const cells = (l) =>
+        l.trim().replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim()))
+      const rows = [cells(line)]
+      i += 2
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(cells(lines[i++]))
+      i--
+      const cols = Math.max(...rows.map((r) => r.length))
+      const widths = Array.from({ length: cols }, (_, c) =>
+        Math.max(...rows.map((r) => visibleLen(r[c] ?? ''))),
+      )
+      const pad = (cell, n) => cell + ' '.repeat(Math.max(0, n - visibleLen(cell)))
+      gap()
+      rows.forEach((row, ri) => {
+        const cs = widths.map((n, c) => pad(ri === 0 ? BOLD + (row[c] ?? '') + OFF : row[c] ?? '', n))
+        out.push(cs.join(`${RULE} │ ${OFF}`).trimEnd())
+        if (ri === 0) out.push(`${RULE}${widths.map((n) => '─'.repeat(n)).join('─┼─')}${OFF}`)
+      })
+      out.push('')
+      continue
+    }
+
+    // Horizontal rule.
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
+      gap()
+      out.push(`${RULE}${'─'.repeat(width)}${OFF}`)
+      out.push('')
+      continue
+    }
+
+    // Heading.
+    const head = line.match(/^(#{1,6})\s+(.*?)\s*#*$/)
+    if (head) {
+      gap()
+      const style = head[1].length <= 2 ? BOLD + UNDER : BOLD
+      out.push(`${style}${inline(head[2])}${OFF}`)
+      continue
+    }
+
+    // Blockquote.
+    const quote = line.match(/^\s*>\s?(.*)$/)
+    if (quote) {
+      for (const l of wrapAt(inline(quote[1]), width - 2)) out.push(`${RULE}│${OFF} ${DIM}${l}${OFF}`)
+      continue
+    }
+
+    // List item, bulleted or numbered, with a hanging indent on wrap.
+    const item = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/)
+    if (item) {
+      const depth = Math.min(Math.floor(item[1].length / 2), BULLETS.length - 1)
+      const marker = /^\d/.test(item[2]) ? `${DIM}${item[2]}${OFF}` : `${RULE}${BULLETS[depth]}${OFF}`
+      let body = item[3].replace(/^\[([ xX])\]\s+/, (_, m) => (m === ' ' ? '☐ ' : '☑ '))
+      const lead = '  '.repeat(depth) + ' '.repeat(visibleLen(marker) + 1)
+      const wrapped = wrapAt(inline(body), width - lead.length)
+      out.push(`${'  '.repeat(depth)}${marker} ${wrapped[0]}`)
+      for (const l of wrapped.slice(1)) out.push(lead + l)
+      continue
+    }
+
+    if (!line.trim()) {
+      gap()
+      continue
+    }
+
+    for (const l of wrapAt(inline(line), width)) out.push(l)
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
 
 function printReply(r) {
   const secs = `${DIM}${(r.ms / 1000).toFixed(1)}s${OFF}`
@@ -223,7 +374,7 @@ function printReply(r) {
     return
   }
   console.log(`\n${tag(r.name)} ${secs}`)
-  console.log(indent(r.text))
+  console.log(indent(markdown(r.text)))
 }
 
 function rule(text) {
@@ -405,14 +556,14 @@ async function solve(state, problem) {
     if (!parsed) {
       // No usable JSON — treat the prose as the answer rather than losing the work.
       console.log(`\n${tag(state.manager)} ${DIM}(no decision block — treating as final)${OFF}`)
-      console.log(indent(decision.text))
+      console.log(indent(markdown(decision.text)))
       state.log.push({ from: state.manager, role: 'manager', text: decision.text })
       return
     }
 
     if (parsed.assessment) {
       console.log(`\n${tag(state.manager)} ${DIM}manager${OFF}`)
-      console.log(indent(parsed.assessment))
+      console.log(indent(markdown(parsed.assessment)))
     }
     state.log.push({
       from: state.manager,
@@ -423,7 +574,7 @@ async function solve(state, problem) {
     if (parsed.action === 'final') {
       rule('final answer')
       console.log(`${tag(state.manager)} ${DIM}· manager${OFF}\n`)
-      console.log(indent(parsed.final_answer || '(manager returned an empty answer)'))
+      console.log(indent(markdown(parsed.final_answer || '(manager returned an empty answer)')))
       console.log()
       state.log.push({ from: state.manager, role: 'manager', text: String(parsed.final_answer ?? '') })
       return
@@ -476,6 +627,8 @@ function parseArgs(argv) {
       const n = Number(argv[++i])
       if (!Number.isFinite(n) || n < 1) fail('--timeout needs a positive number of seconds')
       timeoutMs = n * 1000
+    } else if (a === '--raw' || a === '--no-markdown') {
+      markdownOn = false
     } else if (a === '-h' || a === '--help') {
       usage()
       process.exit(0)
@@ -501,6 +654,7 @@ ${DIM}one problem, four agents, one of them managing.${OFF}
   ctalk -m codex "..."                pick the manager (default: claude)
   ctalk -r 8 "..."                    allow more manager rounds (default: 5)
   ctalk -t 600 "..."                  per-agent timeout in seconds (default: 300)
+  ctalk --raw "..."                   print replies as raw markdown, unrendered
 
 Agents: ${NAMES.map((n) => AGENTS[n].label).join(', ')}
 They run as your already-logged-in CLIs — no keys, no servers.
@@ -509,6 +663,7 @@ In the interactive room:
   /manager <name>    hand the manager role to another agent
   /rounds <n>        change the round limit
   /agents            show the roster
+  /raw               toggle markdown rendering off/on
   /quit              exit
 `)
 }
@@ -549,6 +704,9 @@ ${BANNER}
           state.manager = args[0]
           console.log(`  ${DIM}manager is now ${AGENTS[state.manager].label}${OFF}\n`)
         }
+      } else if (cmd === 'raw') {
+        markdownOn = !markdownOn
+        console.log(`  ${DIM}markdown rendering ${markdownOn ? 'on' : 'off'}${OFF}\n`)
       } else if (cmd === 'rounds') {
         const n = Number(args[0])
         if (!Number.isInteger(n) || n < 1) console.log(`  ${RED}/rounds needs a positive integer${OFF}\n`)

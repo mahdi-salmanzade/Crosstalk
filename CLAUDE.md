@@ -8,8 +8,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 and has one of them act as **manager**, deciding each round who works on what until the problem is
 solved.
 
-The entire program is `ctalk.mjs` (~580 lines, single file). **No dependencies, no build step, no
-`package.json`.** It is plain Node ESM run directly. Do not add a bundler, a framework, or a
+The entire program is `ctalk.mjs` (~735 lines, single file; `md-test.mjs` beside it is a free
+offline test for the markdown renderer). **No dependencies, no build step, no `package.json`.** It is plain Node ESM run directly. Do not add a bundler, a framework, or a
 dependency without a strong reason — the value of this tool is that it is one readable file that
 shells out to binaries the user already has.
 
@@ -36,6 +36,7 @@ Cheap checks, in increasing cost:
 
 ```bash
 node --check ctalk.mjs                                    # free
+node md-test.mjs                                          # free, 26 checks on markdown rendering
 ctalk --help                                              # free, catches banner/usage breakage
 printf '/manager grok\n/rounds 7\n/agents\n/quit\n' | ctalk   # free, exercises REPL + arg state
 ctalk -r 2 "What is 2^10 minus the days in a leap year?"  # ~1 min, full loop, verifiable answer
@@ -106,6 +107,24 @@ Two fallbacks that exist for real observed failures, worth preserving:
 Because the protocol is prompt-level rather than using per-CLI structured-output flags, **any of the
 four can manage.** All four were verified to comply. Don't replace it with `--json-schema` /
 `--output-schema` — those flags differ per CLI and would break manager portability.
+
+### Markdown rendering
+
+Agents answer in markdown whether asked to or not, so `markdown()` renders it to ANSI before
+printing (worker replies, manager assessments, the final answer). It is a deliberately small
+block-then-inline renderer: headings, lists, blockquotes, rules, fenced code, pipe tables, and
+inline emphasis/code/links. Anything it doesn't recognise is passed through as text, so it can
+never lose content. Two rules to preserve:
+
+- **Only rendering is markdown-aware; `state.log` stores the raw text.** Agents must see each
+  other's markdown source, not a terminal rendering of it.
+- **Code spans and fenced blocks are never re-parsed or wrapped.** `inline()` stashes backtick
+  spans behind NUL-delimited index sentinels before applying emphasis, so `**` inside backticks stays
+  literal. Wrapping uses `visibleLen()`, which strips ANSI — measuring the styled string directly
+  wraps far too early.
+
+`--raw` (or `/raw` in the room) turns rendering off and prints the source markdown, which is the
+first thing to try when output looks mangled.
 
 ### Control flow (`solve()`)
 
